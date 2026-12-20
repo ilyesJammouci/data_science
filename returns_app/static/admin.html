@@ -1,0 +1,195 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Admin Dashboard</title>
+  <script>try { var t = localStorage.getItem("theme"); if (t) document.documentElement.dataset.theme = t; } catch (e) {}</script>
+  <link rel="stylesheet" href="/static/style.css?v=__V__">
+  <link rel="icon" href="/static/favicon.svg?v=__V__" type="image/svg+xml">
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a class="brand" href="/admin"><span class="brand-mark" aria-hidden="true">
+        <svg width="15" height="15" viewBox="0 0 16 16"><path d="M2 10l4-4 3 3 5-5" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      </span><span>Return Risk<small>Admin console</small></span></a>
+      <nav class="nav">
+        <a href="/">Predict</a>
+        <a href="/admin" class="active">Admin</a>
+        <a href="/admin/logout" id="logout-link">Sign out</a>
+        <button class="icon-btn" type="button" data-theme-toggle></button>
+      </nav>
+    </div>
+  </header>
+
+  <div class="shell">
+    <aside class="side">
+      <nav class="side-nav" role="tablist" aria-label="Dashboard sections">
+        <button role="tab" data-tab="overview" data-icon="home">Overview</button>
+        <button role="tab" data-tab="usage" data-icon="activity">Usage</button>
+        <button role="tab" data-tab="model" data-icon="gauge">Model performance</button>
+        <button role="tab" data-tab="explain" data-icon="layers">Explainability</button>
+        <button role="tab" data-tab="ai" data-icon="sparkles">AI explanations</button>
+      </nav>
+      <div class="side-meta" id="side-meta"></div>
+    </aside>
+
+    <div class="content">
+      <div class="page-head">
+        <div>
+          <h1 id="page-title">Overview</h1>
+          <p class="muted" id="subtitle">Loading…</p>
+        </div>
+        <div class="actions">
+          <a class="btn" href="/api/admin/predictions.csv" download id="csv-btn">Download log</a>
+          <button class="btn" id="refresh" type="button">Refresh</button>
+        </div>
+      </div>
+      <div id="error" class="alert" hidden></div>
+
+      <!-- ================= OVERVIEW ================= -->
+      <section data-panel="overview">
+        <div class="tiles" id="overview-tiles"></div>
+        <div class="grid grid-2">
+          <div class="card span-2" id="c-ov-day">
+            <div class="card-head"><div><h2>Predictions per day</h2><p class="muted small">Last 14 days (UTC)</p></div></div>
+            <div id="ch-ov-day"></div>
+          </div>
+          <div class="card" id="c-ov-risk">
+            <div class="card-head"><div><h2>Risk mix of served predictions</h2><p class="muted small">Low &lt; 35% · medium 35–65% · high ≥ 65%</p></div></div>
+            <div id="ch-ov-risk"></div>
+          </div>
+          <div class="card" id="c-ov-drivers">
+            <div class="card-head"><div><h2>What drives served predictions</h2><p class="muted small">Average size of each input's SHAP effect, in percentage points</p></div></div>
+            <div id="ch-ov-drivers"></div>
+          </div>
+          <div class="card span-2">
+            <div class="card-head"><div><h2>Latest requests</h2><p class="muted small">Newest first</p></div></div>
+            <div class="table-wrap" id="ov-recent"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ================= USAGE ================= -->
+      <section data-panel="usage" hidden>
+        <div class="tiles" id="usage-tiles"></div>
+        <div class="grid grid-2">
+          <div class="card span-2" id="c-per-day">
+            <div class="card-head"><div><h2>Predictions per day</h2><p class="muted small">Successful predictions, last 30 days (UTC)</p></div></div>
+            <div id="ch-per-day"></div>
+          </div>
+          <div class="card" id="c-hist">
+            <div class="card-head"><div><h2>Predicted probability of return</h2><p class="muted small">Served predictions per probability band</p></div></div>
+            <div id="ch-hist"></div>
+          </div>
+          <div class="card" id="c-risk">
+            <div class="card-head"><div><h2>Risk levels served</h2><p class="muted small">Low &lt; 35% · medium 35–65% · high ≥ 65%</p></div></div>
+            <div id="ch-risk"></div>
+          </div>
+          <div class="card" id="c-seg-productType">
+            <div class="card-head"><div><h2>Requests by product type</h2><p class="muted small">Hover for the average predicted probability</p></div></div>
+            <div id="ch-seg-productType"></div>
+          </div>
+          <div class="card" id="c-seg-shippingCountry">
+            <div class="card-head"><div><h2>Requests by shipping country</h2><p class="muted small">Hover for the average predicted probability</p></div></div>
+            <div id="ch-seg-shippingCountry"></div>
+          </div>
+          <div class="card" id="c-seg-brandDesc">
+            <div class="card-head"><div><h2>Requests by brand</h2><p class="muted small">Hover for the average predicted probability</p></div></div>
+            <div id="ch-seg-brandDesc"></div>
+          </div>
+          <div class="card span-2">
+            <div class="card-head"><div><h2>Recent requests</h2><p class="muted small">Last 25, newest first, including rejected ones</p></div></div>
+            <div class="table-wrap" id="recent"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ================= MODEL ================= -->
+      <section data-panel="model" hidden>
+        <div class="tiles" id="model-tiles"></div>
+        <div class="grid grid-2">
+          <div class="card"><div class="card-head"><h2>Model details</h2></div><dl class="kv" id="model-details"></dl></div>
+          <div class="card"><div class="card-head"><h2>Data</h2></div><dl class="kv" id="model-data"></dl></div>
+          <div class="card" id="c-roc">
+            <div class="card-head"><div><h2>ROC curve</h2><p class="muted small">Testing split · the closer to the top-left, the better</p></div></div>
+            <div id="ch-roc"></div>
+          </div>
+          <div class="card" id="c-cal">
+            <div class="card-head"><div><h2>Calibration</h2><p class="muted small">Actual return rate per predicted-probability band</p></div></div>
+            <div id="ch-cal"></div>
+          </div>
+          <div class="card" id="c-imp">
+            <div class="card-head"><div><h2>Feature importance (gain)</h2><p class="muted small">Share of total gain, top 15 features</p></div></div>
+            <div id="ch-imp"></div>
+          </div>
+          <div class="card" id="c-country">
+            <div class="card-head"><div><h2>Return rate by country</h2><p class="muted small">Testing split, actual vs average predicted</p></div></div>
+            <div id="lg-country" style="margin-bottom:8px"></div>
+            <div id="ch-country"></div>
+          </div>
+          <div class="card" id="c-curve">
+            <div class="card-head"><div><h2>Learning curve</h2><p class="muted small">ROC AUC per boosting round</p></div></div>
+            <div id="lg-curve" style="margin-bottom:8px"></div>
+            <div id="ch-curve"></div>
+          </div>
+          <div class="card" id="c-testhist">
+            <div class="card-head"><div><h2>Predicted probabilities on the testing split</h2><p class="muted small">Events per 5% band</p></div></div>
+            <div id="ch-testhist"></div>
+          </div>
+          <div class="card">
+            <div class="card-head"><div><h2>Confusion matrix</h2><p class="muted small">Testing split at the decision threshold</p></div></div>
+            <div class="table-wrap" id="confusion"></div>
+          </div>
+          <div class="card"><div class="card-head"><h2>Hyperparameters</h2></div><dl class="kv" id="params"></dl></div>
+        </div>
+      </section>
+
+      <!-- ================= EXPLAINABILITY ================= -->
+      <section data-panel="explain" hidden>
+        <div class="card" style="margin-bottom:16px">
+          <div class="card-title"><span class="chip-icon" data-icon="info"></span>
+            <p class="muted">Every prediction is explained with <b>SHAP</b> (TreeExplainer on the XGBoost model). SHAP splits a prediction into one contribution per input; contributions add up exactly to the model's score, starting from the average prediction. Positive values push towards "returned", negative values towards "kept". The charts below summarise SHAP over <span id="shap-n">–</span> random events from the testing split.</p>
+          </div>
+        </div>
+        <div class="grid grid-2">
+          <div class="card" id="c-shap-input">
+            <div class="card-head"><div><h2>Global importance by input</h2><p class="muted small">Mean |SHAP| (log-odds), one-hot columns combined per input</p></div></div>
+            <div id="ch-shap-input"></div>
+          </div>
+          <div class="card" id="c-shap-served">
+            <div class="card-head"><div><h2>Drivers in served predictions</h2><p class="muted small">Mean |effect| in percentage points, over predictions made in this app</p></div></div>
+            <div id="ch-shap-served"></div>
+          </div>
+          <div class="card span-2" id="c-bee">
+            <div class="card-head"><div><h2>SHAP beeswarm, top 12 features</h2><p class="muted small">One dot per event. Position = effect on the prediction, colour = the feature's value.</p></div></div>
+            <div class="legend" style="margin-bottom:8px"><span>Feature value: low</span><span class="ramp"></span><span>high</span><span><i style="background:var(--axis)"></i>missing</span></div>
+            <div id="ch-bee"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ================= AI ================= -->
+      <section data-panel="ai" hidden>
+        <div class="card" id="ai-status" style="margin-bottom:16px"></div>
+        <div class="tiles" id="ai-tiles"></div>
+        <div class="grid grid-2">
+          <div class="card span-2">
+            <div class="card-head"><div><h2>Recent AI explanations</h2><p class="muted small">Newest first, with the prediction they explain</p></div></div>
+            <div class="table-wrap" id="ai-recent"></div>
+          </div>
+          <div class="card span-2">
+            <div class="card-head"><div><h2>Prompt</h2><p class="muted small">Edit in <span class="code">returns_app/prompts.py</span></p></div></div>
+            <details open><summary>System prompt</summary><pre class="prompt-box" id="system-prompt"></pre></details>
+            <details style="margin-top:10px"><summary>Example of the facts sent for one prediction</summary><pre class="prompt-box" id="user-prompt"></pre></details>
+          </div>
+        </div>
+      </section>
+    </div>
+  </div>
+
+  <script src="/static/common.js?v=__V__"></script>
+  <script src="/static/admin.js?v=__V__"></script>
+</body>
+</html>

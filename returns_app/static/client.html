@@ -1,0 +1,134 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Return Risk Predictor</title>
+  <script>try { var t = localStorage.getItem("theme"); if (t) document.documentElement.dataset.theme = t; } catch (e) {}</script>
+  <link rel="stylesheet" href="/static/style.css?v=__V__">
+  <link rel="icon" href="/static/favicon.svg?v=__V__" type="image/svg+xml">
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a class="brand" href="/"><span class="brand-mark" aria-hidden="true">
+        <svg width="15" height="15" viewBox="0 0 16 16"><path d="M2 10l4-4 3 3 5-5" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      </span><span>Return Risk<small>Prediction portal</small></span></a>
+      <nav class="nav">
+        <a href="/" class="active">Predict</a>
+        <a href="/admin">Admin</a>
+        <button class="icon-btn" type="button" data-theme-toggle></button>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <section class="client-hero">
+      <div>
+        <span class="eyebrow" id="eyebrow">Model loading…</span>
+        <h1>Will this purchase be returned?</h1>
+        <p class="muted">Describe the customer and the product. The model estimates the chance of a return, shows how each detail moved that estimate, and explains it in plain words.</p>
+      </div>
+    </section>
+
+    <div class="client-grid">
+      <!-- ============ form ============ -->
+      <form class="card" id="form" novalidate>
+        <div id="form-error" class="alert" role="alert" hidden></div>
+        <div class="presets-head">
+          <h2>Try an example</h2>
+          <p class="muted small">Fills the form and predicts straight away</p>
+        </div>
+        <div class="presets" role="group" aria-label="Quick examples">
+          <button class="preset preset-high" type="button" data-preset="high">
+            <span class="preset-icon" aria-hidden="true">▲</span>
+            <span class="preset-text"><b>High risk</b><small>£89.52 item, Country_B</small></span>
+          </button>
+          <button class="preset preset-low" type="button" data-preset="low">
+            <span class="preset-icon" aria-hidden="true">✓</span>
+            <span class="preset-text"><b>Low risk</b><small>£9.99 bestseller, Country_G</small></span>
+          </button>
+          <button class="preset preset-random" type="button" data-preset="random">
+            <span class="preset-icon" aria-hidden="true" data-icon="dice"></span>
+            <span class="preset-text"><b>Surprise me</b><small>Random realistic purchase</small></span>
+          </button>
+        </div>
+
+        <section class="form-section">
+          <div class="section-title"><span class="chip-icon" data-icon="user"></span><div><h2>Customer</h2><p class="muted small">Who is buying</p></div></div>
+          <div class="fields" id="customer-fields"></div>
+        </section>
+        <section class="form-section">
+          <div class="section-title"><span class="chip-icon" data-icon="bag"></span><div><h2>Product</h2><p class="muted small">What they are buying</p></div></div>
+          <div class="fields" id="product-fields"></div>
+        </section>
+
+        <div class="form-footer">
+          <button class="btn btn-ghost" type="button" id="reset">Reset to typical values</button>
+          <button class="btn btn-primary btn-lg" type="submit" id="submit">Predict return risk</button>
+        </div>
+      </form>
+
+      <!-- ============ results ============ -->
+      <div class="stack result-col" aria-live="polite">
+        <section class="card" id="result-empty">
+          <div class="empty">
+            <div>
+              <div class="empty-art" data-icon-lg="gauge"></div>
+              <h2>No prediction yet</h2>
+              <p class="muted">Fill in the form, or pick one of the examples, then press <b>Predict return risk</b>.</p>
+            </div>
+          </div>
+        </section>
+
+        <section class="card" id="result-card" hidden>
+          <div class="result-top">
+            <div class="gauge" id="gauge"></div>
+            <div>
+              <span class="badge" id="risk-badge"></span>
+              <div class="verdict" id="verdict"></div>
+              <p class="muted" id="verdict-sub"></p>
+              <div class="facts" id="facts"></div>
+            </div>
+          </div>
+        </section>
+
+        <section class="card ai-card" id="ai-card" hidden>
+          <div class="card-head">
+            <div class="card-title"><span class="chip-icon" data-icon="sparkles"></span><div><h2>Why the model said this</h2><p class="muted small">Plain-language summary written by AI from the SHAP values below</p></div></div>
+          </div>
+          <div id="ai-body"></div>
+          <div class="ai-foot" id="ai-foot" hidden>
+            <span id="ai-model"></span>
+            <span class="actions">
+              <button class="btn btn-sm" type="button" id="ai-copy"></button>
+              <button class="btn btn-sm" type="button" id="ai-retry"></button>
+            </span>
+          </div>
+        </section>
+
+        <section class="card" id="shap-card" hidden>
+          <div class="card-head">
+            <div class="card-title"><span class="chip-icon" data-icon="bars"></span><div><h2>How each detail moved the estimate</h2><p class="muted small">SHAP waterfall: starts at the average purchase and adds each input's effect</p></div></div>
+          </div>
+          <div class="legend" style="margin-bottom:10px">
+            <span><i style="background:var(--raise)"></i>Raises return risk</span>
+            <span><i style="background:var(--lower)"></i>Lowers return risk</span>
+          </div>
+          <div id="waterfall"></div>
+        </section>
+
+        <section class="card" id="history-card" hidden>
+          <div class="card-head">
+            <div class="card-title"><span class="chip-icon" data-icon="history"></span><div><h2>Your recent predictions</h2><p class="muted small">This session · click one to load its details again</p></div></div>
+          </div>
+          <div class="history" id="history"></div>
+        </section>
+      </div>
+    </div>
+  </main>
+
+  <script src="/static/common.js?v=__V__"></script>
+  <script src="/static/client.js?v=__V__"></script>
+</body>
+</html>

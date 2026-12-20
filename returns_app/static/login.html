@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Admin Sign In</title>
+  <script>try { var t = localStorage.getItem("theme"); if (t) document.documentElement.dataset.theme = t; } catch (e) {}</script>
+  <link rel="stylesheet" href="/static/style.css?v=__V__">
+  <link rel="icon" href="/static/favicon.svg?v=__V__" type="image/svg+xml">
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a class="brand" href="/"><span class="brand-mark" aria-hidden="true">
+        <svg width="15" height="15" viewBox="0 0 16 16"><path d="M2 10l4-4 3 3 5-5" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      </span><span>Return Risk<small>Admin console</small></span></a>
+      <nav class="nav"><a href="/">Predict</a><a href="/admin" class="active">Admin</a><button class="icon-btn" type="button" data-theme-toggle></button></nav>
+    </div>
+  </header>
+  <main style="max-width:420px;padding-top:72px">
+    <form class="card" id="login" style="padding:28px">
+      <div class="empty-art" style="width:52px;height:52px;margin:0 0 16px" id="lock"></div>
+      <h1 style="margin-bottom:6px">Admin sign in</h1>
+      <p class="muted" style="margin-bottom:20px">See how the model performs, how it is used, and why it predicts what it does.</p>
+      <div id="error" class="alert" role="alert" hidden></div>
+      <div class="field" style="margin-bottom:16px">
+        <label for="password">Password</label>
+        <input id="password" type="password" autocomplete="current-password" required autofocus>
+      </div>
+      <button class="btn btn-primary btn-lg" type="submit" id="submit" style="width:100%">Sign in</button>
+    </form>
+  </main>
+  <script src="/static/common.js?v=__V__"></script>
+  <script>
+    document.getElementById("lock").innerHTML = icon("lock", 24);
+    document.getElementById("login").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const err = document.getElementById("error");
+      err.hidden = true;
+      try {
+        await api("/api/admin/login", { method: "POST", body: JSON.stringify({ password: document.getElementById("password").value }) });
+        location.reload();
+      } catch (ex) {
+        err.textContent = ex.status === 401 ? "Wrong password." : `Sign in failed: ${ex.message}`;
+        err.hidden = false;
+      }
+    });
+  </script>
+</body>
+</html>
