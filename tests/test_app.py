@@ -3,7 +3,9 @@
 OpenAI is never called for real: the LLM client gets an httpx MockTransport that plays the
 Chat Completions API, so the request the SDK sends and the response parsing are both exercised.
 """
+import io
 import json
+import shutil
 import sqlite3
 from pathlib import Path
 
@@ -225,12 +227,8 @@ def test_env_file_is_reread_without_restart(tmp_path):
 
 def test_groq_is_used_when_its_key_is_set(tmp_path):
     calls = []
-    c, _ = make_client(tmp_path, "OPENAI_API_KEY=sk-old
-OPENAI_MODEL=gpt-4
-"
-                                 "GROQ_API_KEY=gsk_test
-GROQ_MODEL=llama-3.3-70b-versatile
-",
+    c, _ = make_client(tmp_path, "OPENAI_API_KEY=sk-old\nOPENAI_MODEL=gpt-4\n"
+                                 "GROQ_API_KEY=gsk_test\nGROQ_MODEL=llama-3.3-70b-versatile\n",
                        fake_openai(calls, text="<think>reasoning</think> High risk because of Country_B."))
     with c:
         assert c.get("/api/schema").json()["ai"] == {"configured": True, "provider": "Groq", "model": "llama-3.3-70b-versatile"}
@@ -305,3 +303,225 @@ def test_log_survives_restart(tmp_path):
     with c2:
         login(c2)
         assert c2.get("/api/admin/usage").json()["totals"]["ok"] == 1
+
+
+# ---- training from an uploaded CSV ------------------------------------------------------------
+def synthetic_csv(n=800, seed=0, **overrides) -> str:
+    """Purchases where a high price and Country_B make returns likelier, so the model has something to learn."""
+    rng = np.random.default_rng(seed)
+    meta = json.loads((MODEL_DIR / "metadata.json").read_text())
+    cats = meta["categories"]
+    df = pd.DataFrame({
+        "yearOfBirth": rng.integers(1940, 2005, n), "isMale": rng.integers(0, 2, n), "premier": rng.integers(0, 2, n),
+        "shippingCountry": rng.choice(cats["shippingCountry"], n), "salesPerCustomer": rng.integers(1, 400, n),
+        "productType": rng.choice(cats["productType"], n), "brandDesc": rng.choice(cats["brandDesc"], n),
+        "avgGbpPrice": rng.uniform(2, 150, n).round(2), "avgDiscountValue": rng.uniform(0, 40, n).round(2),
+        "salesPerProduct": rng.integers(1, 2000, n),
+    })
+    logit = (df["avgGbpPrice"] - 60) / 25 + 1.5 * (df["shippingCountry"] == "Country_B")
+    df["isReturned"] = (rng.random(n) < 1 / (1 + np.exp(-logit))).astype(int)
+    df.loc[:20, ["yearOfBirth", "isMale"]] = np.nan          # some unknown customers
+    for col, value in overrides.items():
+        df[col] = value
+    return df.to_csv(index=False)
+
+
+@pytest.fixture()
+def train_client(tmp_path):
+    model_dir = tmp_path / "models"
+    shutil.copytree(MODEL_DIR, model_dir, ignore=shutil.ignore_patterns("previous"))
+    env_file = tmp_path / ".env"
+    env_file.write_text("")
+    app = create_app(model_dir=model_dir, db_path=tmp_path / "data" / "test.db", admin_password=PASSWORD,
+                     env_file=env_file, llm=LLMExplainer(env_file))
+    with TestClient(app) as c:
+        login(c)
+        yield c, model_dir
+
+
+def upload(client, text, filename="purchases.csv"):
+    return client.post(f"/api/admin/training?filename={filename}", content=text.encode(),
+                       headers={"Content-Type": "text/csv"})
+
+
+def test_training_requires_login(client):
+    assert client.get("/api/admin/training").status_code == 401
+    assert upload(client, synthetic_csv()).status_code == 401
+    assert client.get("/api/admin/training/template.csv").status_code == 401
+
+
+def test_training_template_has_the_required_columns(train_client):
+    client, _ = train_client
+    text = client.get("/api/admin/training/template.csv").text
+    rows = pd.read_csv(io.StringIO(text))
+    assert set(rows.columns) == set(VALID) | {"isReturned"}
+    assert rows.loc[0, "shippingCountry"] == "Country_G" and rows.loc[1, "premier"] == 0 and rows.loc[1, "isReturned"] == 1
+
+
+@pytest.mark.parametrize("text, fragment", [
+    ("a,b\n1,2\n", "missing columns"),
+    (synthetic_csv(n=100), "at least 200"),
+    (synthetic_csv(isReturned=0), "at least 20 returned"),
+    (synthetic_csv(isReturned="maybe"), "isReturned: 800 values are not true/false"),
+    (synthetic_csv(avgGbpPrice="cheap"), "avgGbpPrice: 800 values are not numbers"),
+    ("", "empty"),
+])
+def test_training_rejects_bad_csv(train_client, text, fragment):
+    client, model_dir = train_client
+    before = (model_dir / "model.json").read_bytes()
+    r = upload(client, text)
+    assert r.status_code == 422 and fragment in " ".join(r.json()["detail"])
+    assert client.get("/api/admin/training").json()["status"] == "idle"
+    assert (model_dir / "model.json").read_bytes() == before
+
+
+def test_training_from_csv_swaps_model_and_can_restore(train_client):
+    client, model_dir = train_client
+    old_version = client.get("/api/health").json()["model_version"]
+
+    r = upload(client, synthetic_csv())
+    assert r.status_code == 202 and r.json()["status"] == "running" and r.json()["rows"] == 800
+    client.app.state.training.wait(300)
+
+    st = client.get("/api/admin/training").json()
+    assert st["status"] == "succeeded", st
+    assert st["metrics"]["roc_auc"] > 0.7 and st["previous_available"]
+    assert any("Test ROC AUC" in line for line in st["log"])
+
+    meta = client.get("/api/admin/model").json()
+    assert meta["version"] != old_version and meta["source"] == "CSV upload: purchases.csv"
+    assert meta["data"]["test_events"] == 160
+    assert client.get("/api/health").json()["model_version"] == meta["version"]
+    assert (model_dir / "previous" / "model.json").exists()
+
+    body = client.post("/api/predict", json=VALID).json()        # the new model serves predictions
+    assert body["model_version"] == meta["version"] and 0 <= body["probability"] <= 1
+
+    r = client.post("/api/admin/training/restore")
+    assert r.status_code == 200 and r.json()["model_version"] == old_version
+    assert client.get("/api/health").json()["model_version"] == old_version
+
+
+def test_training_rejects_second_run_while_busy(train_client):
+    client, _ = train_client
+    assert upload(client, synthetic_csv()).status_code == 202
+    second = upload(client, synthetic_csv())
+    client.app.state.training.wait(300)
+    assert second.status_code == 409 or client.get("/api/admin/training").json()["status"] == "succeeded"
+
+
+def test_restore_without_backup_is_404(train_client):
+    client, _ = train_client
+    assert client.post("/api/admin/training/restore").status_code == 404
+
+
+# ---- training filters and options -------------------------------------------------------------
+def filter_csv(n=1000, seed=1) -> str:
+    """synthetic_csv plus an orderDate column, 50 unknown customers and 30 placeholder birth years."""
+    df = pd.read_csv(io.StringIO(synthetic_csv(n=n, seed=seed)))
+    df["orderDate"] = pd.date_range("2024-01-01", periods=n, freq="8h").strftime("%Y-%m-%d %H:%M")
+    df.loc[100:149, ["yearOfBirth", "isMale", "premier", "shippingCountry", "salesPerCustomer"]] = np.nan
+    df.loc[200:229, "yearOfBirth"] = 1900
+    df["notes"] = "free text"                                    # extra non-date column is ignored
+    return df.to_csv(index=False)
+
+
+def upload_for_filters(client):
+    r = client.post("/api/admin/training/upload?filename=orders.csv", content=filter_csv().encode(),
+                    headers={"Content-Type": "text/csv"})
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def test_upload_summary_feeds_the_filters(train_client):
+    client, _ = train_client
+    u = upload_for_filters(client)
+    assert u["rows"] == 1000 and u["filename"] == "orders.csv"
+    assert u["unknown_customers"] == 50 and u["bad_birth_years"] == 30
+    assert [d["name"] for d in u["date_columns"]] == ["orderDate"]
+    assert u["date_columns"][0]["min"] == "2024-01-01" and u["date_columns"][0]["max"] == str(pd.Timestamp("2024-01-01") + pd.Timedelta(hours=8 * 999))[:10]
+    countries = {c["value"]: c["count"] for c in u["categories"]["shippingCountry"]}
+    assert sum(countries.values()) == 950                         # the 50 unknown customers have no country
+    assert u["price"]["min"] >= 2 and u["price"]["max"] <= 150
+
+
+def test_preview_applies_each_filter(train_client):
+    client, _ = train_client
+    u = upload_for_filters(client)
+    df = pd.read_csv(io.StringIO(filter_csv()), parse_dates=["orderDate"])
+
+    def preview(**filters):
+        r = client.post("/api/admin/training/preview", json={"upload_id": u["upload_id"], "filters": filters, "test_share": 0.25})
+        assert r.status_code == 200, r.text
+        return r.json()
+
+    assert preview()["rows"] == 1000 and preview()["test_rows"] == 250
+    assert preview(drop_unknown_customers=True)["rows"] == 950
+    assert preview(drop_bad_birth_years=True)["rows"] == 970
+    some = ["Country_B", "Country_E", "Country_G"]
+    assert preview(shippingCountry=some)["rows"] == int(df["shippingCountry"].isin(some).sum())
+    assert preview(min_price=20, max_price=80)["rows"] == int(df["avgGbpPrice"].between(20, 80).sum())
+    p = preview(date_column="orderDate", date_from="2024-03-01", date_to="2024-06-30")
+    in_range = (df["orderDate"] >= "2024-03-01") & (df["orderDate"] < "2024-07-01")
+    assert p["rows"] == int(in_range.sum()) and p["ok"]
+    assert "orderDate from 2024-03-01 to 2024-06-30" in p["filters_applied"]
+
+    assert "minimum" in preview(min_price=90, max_price=10)["problems"][0]
+    assert "date column" in preview(date_from="2024-03-01")["problems"][0]
+    assert "not a date column" in preview(date_column="notes", date_from="2024-03-01")["problems"][0]
+    assert "choose at least one" in preview(productType=[])["problems"][0]
+    tiny = preview(date_column="orderDate", date_from="2024-01-01", date_to="2024-01-10")
+    assert not tiny["ok"] and "at least 200" in tiny["problems"][0]
+
+
+def test_training_with_filters_and_options(train_client):
+    client, _ = train_client
+    u = upload_for_filters(client)
+    keep = ["Country_A", "Country_B", "Country_C", "Country_D", "Country_E", "Country_F", "Country_G"]
+    body = {"upload_id": u["upload_id"], "test_share": 0.3, "threshold": 0.35,
+            "filters": {"shippingCountry": keep, "drop_bad_birth_years": True}}
+    preview = client.post("/api/admin/training/preview", json=body).json()
+    r = client.post("/api/admin/training/start", json=body)
+    assert r.status_code == 202, r.text
+    client.app.state.training.wait(300)
+    st = client.get("/api/admin/training").json()
+    assert st["status"] == "succeeded", st
+    assert st["rows"] == preview["rows"] and st["threshold"] == 0.35 and st["test_share"] == 0.3
+
+    meta = client.get("/api/admin/model").json()
+    assert meta["threshold"] == 0.35
+    assert meta["data"]["test_events"] == pytest.approx(preview["rows"] * 0.3, abs=2)
+    assert set(meta["categories"]["shippingCountry"]) <= set(keep)
+    opts = meta["training_options"]
+    assert opts["rows_used"] == preview["rows"] and opts["filters"]["shippingCountry"] == keep
+    cm = meta["confusion_matrix"]
+    assert sum(cm.values()) == meta["data"]["test_events"]
+    # the new threshold is what the app uses for labels
+    p = client.post("/api/predict", json=VALID).json()
+    assert p["threshold"] == 0.35 and p["label"] == int(p["probability"] >= 0.35)
+
+
+@pytest.mark.parametrize("change", [{"test_share": 0.5}, {"test_share": 0.05}, {"threshold": 1.0}, {"threshold": 0}])
+def test_training_options_out_of_range(train_client, change):
+    client, _ = train_client
+    u = upload_for_filters(client)
+    r = client.post("/api/admin/training/start", json={"upload_id": u["upload_id"], **change})
+    assert r.status_code == 422
+    assert client.get("/api/admin/training").json()["status"] == "idle"
+
+
+def test_unknown_upload_id_is_404(train_client):
+    client, _ = train_client
+    assert client.post("/api/admin/training/preview", json={"upload_id": "nope"}).status_code == 404
+    assert client.post("/api/admin/training/upload", content=b"a,b\n1,2\n", headers={"Content-Type": "text/csv"}).status_code == 422
+
+
+def test_login_page_names_default_password_only_while_in_use(tmp_path, client):
+    assert "password-hint" not in client.get("/admin").text          # a real password is set: no hint
+    env_file = tmp_path / "default.env"
+    env_file.write_text("")
+    app = create_app(model_dir=MODEL_DIR, db_path=tmp_path / "d.db", env_file=env_file, llm=LLMExplainer(env_file))
+    with TestClient(app) as c:
+        page = c.get("/admin").text
+        assert "password-hint" in page and "Default password: <span class=\"code\">1234</span>" in page
+        assert c.post("/api/admin/login", json={"password": "1234"}).status_code == 200

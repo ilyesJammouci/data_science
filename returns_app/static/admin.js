@@ -1,5 +1,5 @@
 const $ = (id) => document.getElementById(id);
-const TABS = { overview: "Overview", usage: "Usage", model: "Model performance", explain: "Explainability", ai: "AI explanations" };
+const TABS = { overview: "Overview", usage: "Usage", model: "Model performance", explain: "Explainability", ai: "AI explanations", training: "Training" };
 const RISK_COLORS = { low: "var(--good)", medium: "var(--warning)", high: "var(--critical)" };
 const RISK_GLYPH = { low: "✓", medium: "!", high: "▲" };
 let model, usage, explain, ai;
@@ -118,7 +118,7 @@ function renderModel(m) {
   );
   kv($("model-details"), [
     ["Name", m.model_name], ["Version", m.version], ["Trained", fmt.date(m.trained_at)], ["Algorithm", m.algorithm],
-    ["Target", m.target], ["Feature set", m.feature_set], ["Trees", `${fmt.int(m.n_trees)} (early stopping)`],
+    ["Target", m.target], ["Trained on", m.source || "original dataset (pickles)"], ["Feature set", m.feature_set], ["Trees", `${fmt.int(m.n_trees)} (early stopping)`],
     ["Training time", `${m.fit_seconds} s`], ["Decision threshold", fmt.pct(m.threshold, 0)], ["Explanations", "SHAP TreeExplainer (exact)"],
   ]);
   kv($("model-data"), [
@@ -243,6 +243,283 @@ function renderSideMeta() {
   );
 }
 
+// ---------------------------------------------------------------- training
+let trainPoll = null, lastTrainStatus = null, upload = null, previewTimer = null, previewSeq = 0, previewOk = false;
+const CAT_COLS = ["shippingCountry", "productType", "brandDesc"];
+
+function renderTraining(st) {
+  const running = st.status === "running";
+  $("train-start-label").textContent = running ? "Training…" : "Start training";
+  updateStartButton(running);
+  $("train-restore").hidden = running || !st.previous_available;
+  const labels = { idle: "No training run since the server started", running: `Training on ${st.filename}, started ${fmt.date(st.started_at)}`,
+    succeeded: `Finished ${fmt.date(st.finished_at)} · the new model is live`, failed: `Failed ${fmt.date(st.finished_at)}` };
+  $("train-status-sub").textContent = labels[st.status] || st.status;
+  $("train-tiles").innerHTML = "";
+  $("train-applied").innerHTML = "";
+  if (st.status !== "idle") {
+    const colors = { running: "var(--warning)", succeeded: "var(--good)", failed: "var(--critical)" };
+    $("train-tiles").append(
+      tile("Status", h("span", {}, h("span", { class: "status-dot", style: `background:${colors[st.status]}` }), st.status), st.filename),
+      tile("Rows used", fmt.int(st.rows), `of ${fmt.int(st.total_rows ?? st.rows)} · ${fmt.pct(st.return_rate)} returned`),
+      st.metrics ? tile("Test ROC AUC", fmt.num(st.metrics.roc_auc, 3), `accuracy ${fmt.pct(st.metrics.accuracy)}`)
+        : tile("Options", `${fmt.pct(st.test_share ?? 0.2, 0)} test`, `threshold ${fmt.num(st.threshold ?? 0.5, 2)}`),
+    );
+    const lines = [...(st.filters_applied || [])];
+    if (!lines.length) lines.push("No filters: every row in the file");
+    if (st.metrics) lines.push(`Test share ${fmt.pct(st.test_share, 0)}, threshold ${fmt.num(st.threshold, 2)}: precision ${fmt.pct(st.metrics.precision)}, recall ${fmt.pct(st.metrics.recall)}`);
+    $("train-applied").append(...lines.map((l) => h("li", {}, l)));
+  }
+  if (st.status === "failed" && st.error) showTrainError([st.error], "Training failed:");
+  $("train-log").textContent = st.log?.length ? st.log.join("\n") : "–";
+  $("train-log").scrollTop = $("train-log").scrollHeight;
+}
+
+function updateStartButton(running = lastTrainStatus === "running") {
+  $("train-start").disabled = running || !upload || !previewOk;
+}
+
+function showTrainError(details, title = "The file was not accepted:") {
+  $("train-error").innerHTML = "";
+  $("train-error").append(h("b", {}, title), h("ul", { style: "margin:6px 0 0;padding-left:18px" }, details.map((d) => h("li", {}, d))));
+  $("train-error").hidden = false;
+}
+
+const RESTART_HINT = "The server is running an older version of the app, without the training feature. "
+  + "Stop it (Ctrl+C) and start it again: python -m uvicorn returns_app.main:app --port 8000";
+
+async function refreshTraining() {
+  let st;
+  try { st = await api("/api/admin/training"); } catch (err) {
+    if (err.status === 404) { showTrainError([RESTART_HINT], "Training is not available yet:"); $("train-file").disabled = true; return; }
+    showError(err); return;
+  }
+  const finishedNow = lastTrainStatus === "running" && st.status !== "running";
+  lastTrainStatus = st.status;
+  renderTraining(st);
+  clearInterval(trainPoll); trainPoll = null;
+  if (st.status === "running") trainPoll = setInterval(refreshTraining, 2000);
+  if (finishedNow && st.status === "succeeded") await reloadModel();
+}
+
+async function reloadModel() {
+  model = await api("/api/admin/model");
+  renderModel(model);
+  await refresh();
+}
+
+// -- step 1: upload
+async function uploadFile(file) {
+  $("train-error").hidden = true;
+  $("train-setup").hidden = true;
+  upload = null; updateStartButton();
+  $("train-file-name").textContent = `Uploading and checking ${file.name}…`;
+  try {
+    upload = await api(`/api/admin/training/upload?filename=${encodeURIComponent(file.name)}`,
+      { method: "POST", headers: { "Content-Type": "text/csv" }, body: file });
+  } catch (err) {
+    if (err.status === 401) { location.replace("/admin"); return; }
+    $("train-file-name").textContent = file.name;
+    showTrainError(err.details);
+    return;
+  }
+  $("train-file-name").textContent = file.name;
+  buildFilters();
+  $("train-setup").hidden = false;
+  schedulePreview(0);
+}
+
+// -- step 2: filters
+function buildFilters() {
+  const u = upload;
+  $("train-file-summary").textContent = `${u.filename} · ${fmt.int(u.rows)} rows · ${fmt.pct(u.return_rate)} returned`;
+  const box = $("train-cats");
+  box.innerHTML = "";
+  for (const col of CAT_COLS) {
+    const items = u.categories[col];
+    const legendCount = h("span", { class: "muted" });
+    const list = h("div", { class: "checklist" }, items.map((it) =>
+      h("label", { class: "check" }, h("input", { type: "checkbox", value: it.value, checked: true, "data-cat": col }),
+        h("span", {}, it.value), h("span", { class: "count" }, fmt.int(it.count)))));
+    const setAll = (on) => { list.querySelectorAll("input").forEach((c) => { c.checked = on; }); onFilterChange(); };
+    box.append(h("fieldset", { class: "filter-box", "data-col": col },
+      h("legend", {}, `${INPUT_LABELS[col]} `, legendCount),
+      h("div", { class: "tools" },
+        h("button", { type: "button", class: "btn btn-sm", onclick: () => setAll(true) }, "All"),
+        h("button", { type: "button", class: "btn btn-sm", onclick: () => setAll(false) }, "None")),
+      list));
+  }
+  box.querySelectorAll("input").forEach((c) => c.addEventListener("change", onFilterChange));
+
+  const p = u.price;
+  $("f-min-price").value = ""; $("f-max-price").value = "";
+  $("f-min-price").placeholder = p ? p.min : ""; $("f-max-price").placeholder = p ? p.max : "";
+  $("f-price-hint").textContent = p ? `The file has £${p.min}–£${p.max}.${u.no_price_rows ? ` Setting a range also removes the ${fmt.int(u.no_price_rows)} rows without a price.` : ""}` : "No prices in the file.";
+  $("f-unknown").checked = false; $("f-birth").checked = false;
+  $("f-unknown-n").textContent = `(${fmt.int(u.unknown_customers)} rows)`;
+  $("f-birth-n").textContent = `(${fmt.int(u.bad_birth_years)} rows)`;
+  $("f-unknown").disabled = !u.unknown_customers; $("f-birth").disabled = !u.bad_birth_years;
+
+  const dates = u.date_columns;
+  $("f-date-none").hidden = dates.length > 0;
+  $("f-date-fields").hidden = dates.length === 0;
+  $("f-date-col").innerHTML = "";
+  $("f-date-col").append(h("option", { value: "" }, "No date filter"), ...dates.map((d) => h("option", { value: d.name }, d.name)));
+  $("f-date-from").value = ""; $("f-date-to").value = "";
+  onDateColumn();
+
+  $("o-test").value = 20; $("o-thr").value = 0.5;
+  updateOptionLabels();
+  updateCatLegends();
+}
+
+function onDateColumn() {
+  const d = upload?.date_columns.find((c) => c.name === $("f-date-col").value);
+  for (const id of ["f-date-from", "f-date-to"]) {
+    $(id).disabled = !d;
+    $(id).min = d ? d.min : ""; $(id).max = d ? d.max : "";
+  }
+  if (d) { $("f-date-from").value ||= d.min; $("f-date-to").value ||= d.max; }
+  else { $("f-date-from").value = ""; $("f-date-to").value = ""; }
+  $("f-date-hint").textContent = d ? `The file has ${d.min} to ${d.max}.${d.missing ? ` ${fmt.int(d.missing)} rows have no date and are removed when this filter is on.` : ""}` : "";
+}
+
+function updateCatLegends() {
+  for (const col of CAT_COLS) {
+    const fs = document.querySelector(`fieldset[data-col="${col}"]`);
+    if (!fs) continue;
+    const boxes = fs.querySelectorAll("input[type=checkbox]");
+    const on = [...boxes].filter((b) => b.checked).length;
+    fs.querySelector("legend .muted").textContent = `(${on} of ${boxes.length})`;
+  }
+}
+
+function updateOptionLabels() {
+  $("o-test-val").textContent = `${$("o-test").value}%`;
+  $("o-thr-val").textContent = Number($("o-thr").value).toFixed(2);
+}
+
+function numberOrNull(id) { const v = $(id).value.trim(); return v === "" ? null : Number(v); }
+
+function trainingRequest() {
+  const filters = {};
+  for (const col of CAT_COLS) {
+    const boxes = [...document.querySelectorAll(`input[data-cat="${col}"]`)];
+    const on = boxes.filter((b) => b.checked).map((b) => b.value);
+    if (on.length !== boxes.length) filters[col] = on;          // all ticked = no filter (also keeps blank cells)
+  }
+  filters.min_price = numberOrNull("f-min-price");
+  filters.max_price = numberOrNull("f-max-price");
+  filters.drop_unknown_customers = $("f-unknown").checked;
+  filters.drop_bad_birth_years = $("f-birth").checked;
+  const col = $("f-date-col").value;
+  if (col) {
+    const d = upload.date_columns.find((c) => c.name === col);
+    filters.date_column = col;
+    // the full range of the file = no date filter, so rows without a date are kept
+    filters.date_from = $("f-date-from").value && $("f-date-from").value !== d.min ? $("f-date-from").value : null;
+    filters.date_to = $("f-date-to").value && $("f-date-to").value !== d.max ? $("f-date-to").value : null;
+    if (!filters.date_from && !filters.date_to) delete filters.date_column;
+  }
+  return { upload_id: upload.upload_id, filters, test_share: Number($("o-test").value) / 100, threshold: Number($("o-thr").value) };
+}
+
+function onFilterChange() {
+  updateCatLegends();
+  updateOptionLabels();
+  schedulePreview();
+}
+
+function schedulePreview(delay = 300) {
+  previewOk = false; updateStartButton();
+  clearTimeout(previewTimer);
+  previewTimer = setTimeout(runPreview, delay);
+}
+
+async function runPreview() {
+  if (!upload) return;
+  const seq = ++previewSeq;
+  const box = $("train-preview-text");
+  let p;
+  try {
+    p = await api("/api/admin/training/preview", { method: "POST", body: JSON.stringify(trainingRequest()) });
+  } catch (err) {
+    if (seq !== previewSeq) return;
+    if (err.status === 401) { location.replace("/admin"); return; }
+    if (err.status === 404) { upload = null; $("train-setup").hidden = true; showTrainError([err.message], "Upload again:"); return; }
+    box.innerHTML = ""; box.append(h("b", {}, "Check the filters:"), h("ul", {}, err.details.map((d) => h("li", {}, d))));
+    return;
+  }
+  if (seq !== previewSeq) return;                                   // a newer preview is on its way
+  box.innerHTML = "";
+  box.append(h("div", {}, h("b", {}, `${fmt.int(p.rows)} of ${fmt.int(p.total_rows)} rows`),
+    p.rows ? ` · ${fmt.pct(p.return_rate)} returned · ${fmt.int(p.train_rows)} to train, ${fmt.int(p.test_rows)} to test` : ""));
+  if (p.problems.length) box.append(h("ul", {}, p.problems.map((d) => h("li", {}, d))));
+  previewOk = p.ok;
+  updateStartButton();
+}
+
+// -- step 3: train
+async function startTraining() {
+  if (!upload || !previewOk) return;
+  $("train-error").hidden = true;
+  $("train-start").disabled = true;
+  try {
+    const st = await api("/api/admin/training/start", { method: "POST", body: JSON.stringify(trainingRequest()) });
+    lastTrainStatus = st.status;
+    renderTraining(st);
+    clearInterval(trainPoll);
+    trainPoll = setInterval(refreshTraining, 2000);
+    $("train-status-card").scrollIntoView({ behavior: "smooth", block: "start" });
+  } catch (err) {
+    if (err.status === 401) { location.replace("/admin"); return; }
+    showTrainError(err.details, "Training could not start:");
+    updateStartButton();
+  }
+}
+
+// Download through fetch, so an error (old server, expired session) is shown instead of saved as a file.
+async function downloadTemplate(evt) {
+  evt.preventDefault();
+  const res = await fetch("/api/admin/training/template.csv", { credentials: "same-origin" });
+  if (res.status === 401) { location.replace("/admin"); return; }
+  if (!res.ok) { showTrainError([res.status === 404 ? RESTART_HINT : `HTTP ${res.status}`], "Could not download the example:"); return; }
+  const url = URL.createObjectURL(await res.blob());
+  const a = h("a", { href: url, download: "training_template.csv" });
+  document.body.append(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+async function restorePrevious() {
+  if (!confirm("Switch back to the previous model? The current one becomes the backup.")) return;
+  try {
+    await api("/api/admin/training/restore", { method: "POST" });
+    await reloadModel();
+    await refreshTraining();
+  } catch (err) { showTrainError([err.message], "Could not restore:"); }
+}
+
+function initTraining() {
+  $("train-start").insertAdjacentHTML("afterbegin", icon("cpu", 15));
+  $("train-template").insertAdjacentHTML("afterbegin", icon("download", 15));
+  $("train-template").addEventListener("click", downloadTemplate);
+  $("train-start").addEventListener("click", startTraining);
+  $("train-restore").addEventListener("click", restorePrevious);
+  $("train-reset").addEventListener("click", () => { buildFilters(); schedulePreview(0); });
+  const input = $("train-file"), drop = $("train-drop");
+  input.addEventListener("change", () => { if (input.files[0]) uploadFile(input.files[0]); });
+  drop.addEventListener("dragover", (e) => { e.preventDefault(); drop.classList.add("over"); });
+  drop.addEventListener("dragleave", () => drop.classList.remove("over"));
+  drop.addEventListener("drop", (e) => {
+    e.preventDefault(); drop.classList.remove("over");
+    if (e.dataTransfer.files.length) { input.files = e.dataTransfer.files; input.dispatchEvent(new Event("change")); }
+  });
+  for (const id of ["f-min-price", "f-max-price"]) $(id).addEventListener("input", onFilterChange);
+  for (const id of ["f-unknown", "f-birth", "f-date-from", "f-date-to", "o-test", "o-thr"]) $(id).addEventListener("input", onFilterChange);
+  $("f-date-col").addEventListener("change", () => { $("f-date-from").value = ""; $("f-date-to").value = ""; onDateColumn(); onFilterChange(); });
+  refreshTraining();
+}
+
 // ---------------------------------------------------------------- tabs & refresh
 function selectTab(name) {
   if (!TABS[name]) name = "overview";
@@ -268,6 +545,7 @@ async function refresh() {
   $("logout-link").insertAdjacentHTML("afterbegin", icon("logout", 15));
   document.querySelectorAll(".side-nav button").forEach((b) => b.addEventListener("click", () => selectTab(b.dataset.tab)));
   $("refresh").addEventListener("click", refresh);
+  initTraining();
   let saved = "overview";
   try { saved = localStorage.getItem("admin-tab") || "overview"; } catch { /* storage unavailable */ }
   selectTab(saved);

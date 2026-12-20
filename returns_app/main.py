@@ -4,8 +4,9 @@ Run:  python -m uvicorn returns_app.main:app --port 8000
 Config (.env in the project root, or environment variables):
       GROQ_API_KEY, GROQ_MODEL      - AI explanation paragraph via Groq (optional;
                                       OPENAI_API_KEY / OPENAI_MODEL also work)
-      ADMIN_PASSWORD                - admin dashboard password (default "admin")
+      ADMIN_PASSWORD                - admin dashboard password (default "1234")
       RETURNS_MODEL_DIR, RETURNS_DB - model folder and SQLite log location
+      MAX_UPLOAD_MB                 - largest training CSV accepted (default 200)
 """
 from __future__ import annotations
 
@@ -18,6 +19,7 @@ import secrets
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
+from datetime import date
 from typing import Optional
 
 from dotenv import dotenv_values
@@ -31,11 +33,14 @@ from .llm import LLMExplainer, LLMFailed, LLMNotConfigured
 from .model import ReturnModel
 from .prompts import SYSTEM_PROMPT, build_user_prompt
 from .storage import Store
+from .training import (TEST_SHARE_RANGE, THRESHOLD_RANGE, CsvError, TrainingBusy, TrainingJob,
+                       template_csv)
 
 ROOT = Path(__file__).resolve().parent.parent
 STATIC = Path(__file__).resolve().parent / "static"
 ENV_FILE = ROOT / ".env"
 SESSION_COOKIE = "admin_session"
+DEFAULT_ADMIN_PASSWORD = "1234"
 log = logging.getLogger("returns_app")
 
 
@@ -54,6 +59,29 @@ class PredictionInput(BaseModel):
 
 class LoginInput(BaseModel):
     password: str
+
+
+class TrainingFilters(BaseModel):
+    """Which uploaded rows to train on. Leave a field out (or null) to keep every row."""
+    shippingCountry: Optional[list[str]] = Field(None, description="Countries to keep")
+    productType: Optional[list[str]] = Field(None, description="Product types to keep")
+    brandDesc: Optional[list[str]] = Field(None, description="Brands to keep")
+    min_price: Optional[float] = Field(None, ge=0)
+    max_price: Optional[float] = Field(None, ge=0)
+    drop_unknown_customers: bool = Field(False, description="Remove rows whose customer cells are all blank")
+    drop_bad_birth_years: bool = Field(False, description="Remove rows with birth year 1900 or outside 1920-2005")
+    date_column: Optional[str] = Field(None, description="Date column the range applies to")
+    date_from: Optional[date] = None
+    date_to: Optional[date] = None
+
+
+class TrainingRequest(BaseModel):
+    upload_id: str
+    filters: TrainingFilters = Field(default_factory=TrainingFilters)
+    test_share: float = Field(0.2, ge=TEST_SHARE_RANGE[0], le=TEST_SHARE_RANGE[1],
+                              description="Share of rows held out to test the model")
+    threshold: float = Field(0.5, ge=THRESHOLD_RANGE[0], le=THRESHOLD_RANGE[1],
+                             description="Probability at or above which a purchase is predicted returned")
 
 
 def static_version() -> str:
@@ -78,7 +106,8 @@ def create_app(model_dir: Path | None = None, db_path: Path | None = None, admin
     env_file = env_file or ENV_FILE
     model_dir = model_dir or Path(setting("RETURNS_MODEL_DIR", str(ROOT / "models"), env_file))
     db_path = db_path or Path(setting("RETURNS_DB", str(ROOT / "data" / "app.db"), env_file))
-    admin_password = admin_password or setting("ADMIN_PASSWORD", "admin", env_file)
+    admin_password = admin_password or setting("ADMIN_PASSWORD", DEFAULT_ADMIN_PASSWORD, env_file)
+    max_upload_bytes = int(float(setting("MAX_UPLOAD_MB", "200", env_file)) * 1024 * 1024)
     llm = llm or LLMExplainer(env_file)
     sessions: set[str] = set()
 
@@ -87,8 +116,14 @@ def create_app(model_dir: Path | None = None, db_path: Path | None = None, admin
         app.state.model = ReturnModel(model_dir)
         app.state.store = Store(db_path)
         app.state.llm = llm
-        if admin_password == "admin":
-            log.warning("ADMIN_PASSWORD is the default 'admin'; set it in the environment or .env to change it.")
+
+        def reload_model() -> None:            # called by the training thread once new files are in place
+            app.state.model = ReturnModel(model_dir)
+
+        app.state.training = TrainingJob(model_dir, db_path.parent / "training_runs", on_success=reload_model)
+        if admin_password == DEFAULT_ADMIN_PASSWORD:
+            log.warning("ADMIN_PASSWORD is the default '%s'; set it in the environment or .env to change it.",
+                        DEFAULT_ADMIN_PASSWORD)
         yield
         app.state.store.close()
 
@@ -110,6 +145,11 @@ def create_app(model_dir: Path | None = None, db_path: Path | None = None, admin
 
     def page(name: str) -> HTMLResponse:
         html = (STATIC / name).read_text(encoding="utf-8").replace("__V__", static_version())
+        # The sign-in page names the default password only while it is still in use.
+        hint = (f'<p class="note" id="password-hint" style="margin:-4px 0 16px">Default password: '
+                f'<span class="code">{DEFAULT_ADMIN_PASSWORD}</span>. Change it with ADMIN_PASSWORD in '
+                f'<span class="code">.env</span>.</p>') if admin_password == DEFAULT_ADMIN_PASSWORD else ""
+        html = html.replace("__PASSWORD_HINT__", hint)
         return HTMLResponse(html, headers=no_store)
 
     @app.middleware("http")
@@ -254,6 +294,73 @@ def create_app(model_dir: Path | None = None, db_path: Path | None = None, admin
             writer.writerow([r[k] for k in cols])
         return StreamingResponse(iter([buf.getvalue()]), media_type="text/csv",
                                  headers={"Content-Disposition": "attachment; filename=predictions.csv"})
+
+    # ---- training from an uploaded CSV --------------------------------------------------------
+    @app.get("/api/admin/training", dependencies=[Depends(require_admin)])
+    def training_status(request: Request):
+        return request.app.state.training.status()
+
+    async def read_csv_body(request: Request) -> bytes:
+        declared = int(request.headers.get("content-length") or 0)
+        if declared > max_upload_bytes:
+            raise HTTPException(status_code=413, detail=f"The file is larger than {max_upload_bytes // 2**20} MB")
+        data = await request.body()
+        if len(data) > max_upload_bytes:
+            raise HTTPException(status_code=413, detail=f"The file is larger than {max_upload_bytes // 2**20} MB")
+        if not data.strip():
+            raise HTTPException(status_code=422, detail=["The file is empty"])
+        return data
+
+    def training_call(fn, *args, **kwargs):
+        try:
+            return fn(*args, **kwargs)
+        except TrainingBusy as exc:
+            raise HTTPException(status_code=409, detail=str(exc))
+        except CsvError as exc:
+            raise HTTPException(status_code=422, detail=exc.problems)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=exc.args[0])
+
+    @app.post("/api/admin/training/upload", dependencies=[Depends(require_admin)])
+    async def training_upload(request: Request, filename: str = "upload.csv"):
+        """Step 1. Body: the CSV file (Content-Type text/csv). Returns an upload id and what the filters can offer."""
+        data = await read_csv_body(request)
+        return training_call(request.app.state.training.add_upload, data, Path(filename).name or "upload.csv")
+
+    @app.post("/api/admin/training/preview", dependencies=[Depends(require_admin)])
+    def training_preview(payload: TrainingRequest, request: Request):
+        """Step 2. How many rows the filters leave, and whether that is enough to train."""
+        return training_call(request.app.state.training.preview, payload.upload_id,
+                             payload.filters.model_dump(mode="json"), payload.test_share)
+
+    @app.post("/api/admin/training/start", dependencies=[Depends(require_admin)], status_code=202)
+    def training_start(payload: TrainingRequest, request: Request):
+        """Step 3. Train on the filtered rows in the background."""
+        return training_call(request.app.state.training.start, payload.upload_id,
+                             payload.filters.model_dump(mode="json"), payload.test_share, payload.threshold)
+
+    @app.post("/api/admin/training", dependencies=[Depends(require_admin)], status_code=202)
+    async def training_one_shot(request: Request, filename: str = "upload.csv"):
+        """Upload and train in one call, with no filters and the default options. Body: the CSV file."""
+        if request.app.state.training.running():
+            raise HTTPException(status_code=409, detail="A training run is already in progress")
+        data = await read_csv_body(request)
+        return training_call(request.app.state.training.start_csv, data, Path(filename).name or "upload.csv")
+
+    @app.post("/api/admin/training/restore", dependencies=[Depends(require_admin)])
+    def training_restore(request: Request):
+        try:
+            request.app.state.training.restore_previous()
+        except TrainingBusy as exc:
+            raise HTTPException(status_code=409, detail=str(exc))
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        return {"ok": True, "model_version": request.app.state.model.version}
+
+    @app.get("/api/admin/training/template.csv", dependencies=[Depends(require_admin)])
+    def training_template():
+        return Response(template_csv(), media_type="text/csv",
+                        headers={"Content-Disposition": "attachment; filename=training_template.csv"})
 
     return app
 

@@ -266,6 +266,24 @@ td.wrap { white-space: normal; min-width: 280px; }
 .pill.low { background: var(--good-wash); } .pill.medium { background: var(--warning-wash); } .pill.high { background: var(--critical-wash); }
 .status-ok { color: var(--good-ink); font-weight: 600; }
 .status-invalid, .status-error { color: var(--critical-ink); font-weight: 600; }
+.drop { display: flex; align-items: center; gap: 12px; padding: 18px; border: 1.5px dashed var(--border-strong); border-radius: var(--radius-sm); background: var(--surface-2); cursor: pointer; }
+.drop.over { border-color: var(--accent); }
+.drop input { max-width: 100%; }
+.sub-head { font-size: 13px; font-weight: 600; margin: 16px 0 8px; color: var(--text-secondary); text-transform: uppercase; letter-spacing: .04em; }
+.filter-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 12px; }
+.filter-box { border: 1px solid var(--border-strong); border-radius: var(--radius-sm); padding: 10px 12px 12px; margin: 0; min-width: 0; }
+.filter-box legend { padding: 0 6px; font-weight: 600; font-size: 13px; }
+.filter-box legend .muted { font-weight: 400; }
+.filter-box .tools { display: flex; gap: 6px; margin-bottom: 6px; }
+.checklist { max-height: 180px; overflow: auto; display: flex; flex-direction: column; gap: 3px; }
+.check { display: flex; gap: 8px; align-items: baseline; font-size: 13px; cursor: pointer; margin: 3px 0; }
+.check .count { margin-left: auto; color: var(--text-secondary); font-variant-numeric: tabular-nums; }
+.inline-fields { display: flex; gap: 10px; flex-wrap: wrap; }
+.inline-fields label, label.block { display: flex; align-items: center; gap: 6px; font-size: 13px; margin: 4px 0; }
+.filter-box input[type=number], .filter-box input[type=date], .filter-box select { font: inherit; font-size: 13px; padding: 5px 8px; border: 1px solid var(--border-strong); border-radius: 7px; background: var(--surface); color: var(--text-primary); }
+.filter-box input[type=number] { width: 100px; }
+.preview-bar { display: flex; gap: 12px; align-items: center; justify-content: space-between; flex-wrap: wrap; margin-top: 16px; padding: 12px 14px; border-radius: var(--radius-sm); background: var(--surface-2); }
+.preview-bar ul { margin: 4px 0 0; padding-left: 18px; color: var(--critical); }
 .prompt-box { white-space: pre-wrap; font-family: ui-monospace, "Cascadia Code", Consolas, monospace; font-size: 12px; line-height: 1.55; background: var(--surface-2); border-radius: var(--radius-sm); padding: 12px 14px; max-height: 360px; overflow: auto; margin: 0; }
 details summary { cursor: pointer; font-weight: 600; font-size: 13px; padding: 4px 0; }
 details[open] summary { margin-bottom: 8px; }

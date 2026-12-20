@@ -31,6 +31,7 @@
         <button role="tab" data-tab="model" data-icon="gauge">Model performance</button>
         <button role="tab" data-tab="explain" data-icon="layers">Explainability</button>
         <button role="tab" data-tab="ai" data-icon="sparkles">AI explanations</button>
+        <button role="tab" data-tab="training" data-icon="cpu">Training</button>
       </nav>
       <div class="side-meta" id="side-meta"></div>
     </aside>
@@ -183,6 +184,96 @@
             <div class="card-head"><div><h2>Prompt</h2><p class="muted small">Edit in <span class="code">returns_app/prompts.py</span></p></div></div>
             <details open><summary>System prompt</summary><pre class="prompt-box" id="system-prompt"></pre></details>
             <details style="margin-top:10px"><summary>Example of the facts sent for one prediction</summary><pre class="prompt-box" id="user-prompt"></pre></details>
+          </div>
+        </div>
+      </section>
+
+      <!-- ================= TRAINING ================= -->
+      <section data-panel="training" hidden>
+        <div class="grid grid-2">
+          <div class="card span-2">
+            <div class="card-head"><div><h2>1. Choose a CSV</h2>
+              <p class="muted small">One row per purchase, with the customer and product inputs and whether it was returned</p></div></div>
+            <p class="note" style="margin-top:0">Required columns: <span class="code">yearOfBirth, isMale, premier, shippingCountry, salesPerCustomer, productType, brandDesc, avgGbpPrice, avgDiscountValue, salesPerProduct, isReturned</span>.
+              <span class="code">isReturned</span> is 0 or 1 on every row; other cells may be blank when unknown. Extra columns that hold dates (for example <span class="code">orderDate</span>) can be used to filter by date.
+              When training succeeds, the new model goes live at once and the current one is kept as a backup.</p>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:stretch;margin-top:12px">
+              <label class="drop" id="train-drop" style="flex:1;min-width:260px">
+                <input type="file" id="train-file" accept=".csv,text/csv">
+                <span id="train-file-name" class="muted">Choose a .csv file, or drop it here</span>
+              </label>
+              <a class="btn" href="/api/admin/training/template.csv" download="training_template.csv" id="train-template">Example CSV</a>
+            </div>
+            <div id="train-error" class="alert" hidden style="margin:12px 0 0"></div>
+          </div>
+
+          <div class="card span-2" id="train-setup" hidden>
+            <div class="card-head"><div><h2>2. Filters and training options</h2>
+              <p class="muted small" id="train-file-summary"></p></div>
+              <button class="btn btn-sm btn-ghost" type="button" id="train-reset">Reset filters</button></div>
+
+            <h3 class="sub-head">Rows to train on</h3>
+            <div class="filter-grid" id="train-cats"></div>
+            <div class="filter-grid" style="margin-top:14px">
+              <fieldset class="filter-box">
+                <legend>Price (£)</legend>
+                <div class="inline-fields">
+                  <label>From <input type="number" id="f-min-price" min="0" step="0.01" inputmode="decimal"></label>
+                  <label>to <input type="number" id="f-max-price" min="0" step="0.01" inputmode="decimal"></label>
+                </div>
+                <p class="muted small" id="f-price-hint"></p>
+              </fieldset>
+              <fieldset class="filter-box">
+                <legend>Data quality</legend>
+                <label class="check"><input type="checkbox" id="f-unknown"> <span>Remove unknown customers <span class="muted" id="f-unknown-n"></span></span></label>
+                <label class="check"><input type="checkbox" id="f-birth"> <span>Remove implausible birth years <span class="muted" id="f-birth-n"></span></span></label>
+                <p class="muted small">Unknown customer: every customer cell is blank. Implausible birth year: 1900 (a placeholder) or outside 1920–2005.</p>
+              </fieldset>
+              <fieldset class="filter-box" id="f-date-box">
+                <legend>Date range</legend>
+                <div id="f-date-none" class="muted small">This file has no date column. Add one (for example <span class="code">orderDate</span>) to filter by date.</div>
+                <div id="f-date-fields">
+                  <label class="block">Column <select id="f-date-col"></select></label>
+                  <div class="inline-fields">
+                    <label>From <input type="date" id="f-date-from"></label>
+                    <label>to <input type="date" id="f-date-to"></label>
+                  </div>
+                  <p class="muted small" id="f-date-hint"></p>
+                </div>
+              </fieldset>
+            </div>
+
+            <h3 class="sub-head">Training options</h3>
+            <div class="filter-grid">
+              <fieldset class="filter-box">
+                <legend>Test share <b id="o-test-val">20%</b></legend>
+                <input type="range" id="o-test" min="10" max="30" step="5" value="20" style="width:100%">
+                <p class="muted small">Rows held out to measure the model. More test rows give a more reliable score; fewer leave more rows to learn from.</p>
+              </fieldset>
+              <fieldset class="filter-box">
+                <legend>Decision threshold <b id="o-thr-val">0.50</b></legend>
+                <input type="range" id="o-thr" min="0.05" max="0.95" step="0.05" value="0.5" style="width:100%">
+                <p class="muted small">A purchase is predicted "returned" when its probability is at or above this. Lower catches more returns, at the cost of more false alarms.</p>
+              </fieldset>
+            </div>
+
+            <div class="preview-bar" id="train-preview">
+              <div id="train-preview-text" class="muted">Checking…</div>
+              <button class="btn btn-primary" type="button" id="train-start"><span id="train-start-label">Start training</span></button>
+            </div>
+          </div>
+
+          <div class="card" id="train-status-card">
+            <div class="card-head"><div><h2>3. Training status</h2><p class="muted small" id="train-status-sub">No training run since the server started</p></div></div>
+            <div class="tiles" id="train-tiles"></div>
+            <ul class="small muted" id="train-applied" style="margin:10px 0 0;padding-left:18px"></ul>
+            <div style="display:flex;gap:8px;margin-top:12px">
+              <button class="btn" type="button" id="train-restore" hidden>Restore previous model</button>
+            </div>
+          </div>
+          <div class="card">
+            <div class="card-head"><div><h2>Training log</h2><p class="muted small">Updates every 2 s while a run is in progress</p></div></div>
+            <pre class="prompt-box" id="train-log">–</pre>
           </div>
         </div>
       </section>
